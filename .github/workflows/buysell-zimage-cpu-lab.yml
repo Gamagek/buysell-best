@@ -1,0 +1,73 @@
+name: BuySell isolated Z-Image CPU benchmark
+on:
+  push:
+    branches: ['lab/buysell-zimage-cpu-20261207']
+    paths: ['.github/workflows/buysell-zimage-cpu-lab.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: buysell-zimage-cpu-lab
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.ref == 'refs/heads/lab/buysell-zimage-cpu-20261207'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 65
+    steps:
+      - name: Download pinned public CPU engine and weights, generate background
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/buysell-image-results"
+          work="$RUNNER_TEMP/buysell-image-models"
+          mkdir -p "$out" "$work"
+          exec > >(tee "$out/benchmark.log") 2>&1
+          date -u
+          lscpu
+          free -m
+          df -h "$work"
+          test "$(df -Pk "$work" | awk 'NR==2 {print $4}')" -gt 9000000
+          cd "$work"
+          download() {
+            local url="$1" file="$2" bytes="$3"
+            curl -fL --retry 2 --retry-delay 3 --connect-timeout 20 --max-time 900 --max-filesize "$bytes" -o "$file.part" "$url"
+            test "$(stat -c %s "$file.part")" = "$bytes"
+            mv "$file.part" "$file"
+          }
+          download 'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1203-da1c031/sd-master-da1c031-bin-Linux-Ubuntu-26.04-x86_64.zip' engine.zip 37666644
+          echo '461476e73a9b70b7d127456826d642e85b93f4cea97cc2bd27e43803245c2325  engine.zip' | sha256sum -c -
+          unzip -q engine.zip -d engine
+          exe="$(find "$work/engine" -type f \( -name sd-cli -o -name sd \) -print -quit)"
+          test -n "$exe"
+          chmod u+x "$exe"
+          export LD_LIBRARY_PATH="$(dirname "$exe"):${LD_LIBRARY_PATH:-}"
+          "$exe" --help > "$out/cli-help.txt" 2>&1 || true
+          grep -q -- '--diffusion-model' "$out/cli-help.txt"
+          grep -q -- '--llm' "$out/cli-help.txt"
+          download 'https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/c61c0e422dc8b541b7548cf33a4ef8302b0f8085/z_image_turbo-Q4_K.gguf' zimage.gguf 3864250304
+          download 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf' qwen.gguf 2497281120
+          download 'https://huggingface.co/Comfy-Org/z_image_turbo/resolve/6fc90a3b1b653e935a0d175e260736de25b84df5/split_files/vae/ae.safetensors' vae.safetensors 335304388
+          sha256sum zimage.gguf qwen.gguf vae.safetensors > "$out/model-sha256.txt"
+          export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
+          prompt='Polished warm anime editorial illustration of an inviting modern home office desk, clean fine linework, soft golden daylight through a window, subtle shadows, fresh teal and warm cream palette, balanced perspective, open unobstructed space in the center of the desk for a real product photograph to be composited later. Detailed yet uncluttered, no text, no logos, no specific branded products, no travel scene.'
+          printf '%s\n' "$prompt" > "$out/prompt.txt"
+          /usr/bin/time -v -o "$out/inference-time.txt" timeout 40m "$exe" --diffusion-model "$work/zimage.gguf" --llm "$work/qwen.gguf" --vae "$work/vae.safetensors" -p "$prompt" --cfg-scale 1.0 --steps 8 --diffusion-fa -W 512 -H 512 -t 4 --seed 42 -o "$out/desk-background.png"
+          python3 - "$out/desk-background.png" <<'PY'
+          import pathlib, struct, sys
+          p = pathlib.Path(sys.argv[1])
+          with p.open('rb') as f:
+              header=f.read(24)
+          assert header[:8] == b'\x89PNG\r\n\x1a\n'
+          assert struct.unpack('>II',header[16:24]) == (512,512)
+          assert p.stat().st_size > 1000
+          print('PNG header and dimensions PASS; visual inspection pending',p.stat().st_size)
+          PY
+      - name: Save non-sensitive benchmark results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: buysell-zimage-cpu-benchmark
+          path: ${{ runner.temp }}/buysell-image-results/
+          retention-days: 7
+          if-no-files-found: warn
