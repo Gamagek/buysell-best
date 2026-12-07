@@ -1,4 +1,4 @@
-name: BuySell isolated Z-Image CPU benchmark
+name: BuySell isolated Z-Image CPU step comparison
 on:
   push:
     branches: ['lab/buysell-zimage-cpu-20261207']
@@ -13,7 +13,7 @@ jobs:
   benchmark:
     if: github.ref == 'refs/heads/lab/buysell-zimage-cpu-20261207'
     runs-on: ubuntu-26.04
-    timeout-minutes: 65
+    timeout-minutes: 75
     steps:
       - name: Download pinned public CPU engine and weights, generate background
         shell: bash
@@ -52,7 +52,8 @@ jobs:
           export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
           prompt='Polished warm anime editorial illustration of an inviting modern home office desk, clean fine linework, soft golden daylight through a window, subtle shadows, fresh teal and warm cream palette, balanced perspective, open unobstructed space in the center of the desk for a real product photograph to be composited later. Detailed yet uncluttered, no text, no logos, no specific branded products, no travel scene.'
           printf '%s\n' "$prompt" > "$out/prompt.txt"
-          /usr/bin/time -v -o "$out/inference-time.txt" timeout 40m "$exe" --diffusion-model "$work/zimage.gguf" --llm "$work/qwen.gguf" --vae "$work/vae.safetensors" -p "$prompt" --cfg-scale 1.0 --steps 8 --diffusion-fa -W 512 -H 512 -t 4 --seed 42 -o "$out/desk-background.png"
+          /usr/bin/time -v -o "$out/inference-time.txt" timeout 40m "$exe" --diffusion-model "$work/zimage.gguf" --llm "$work/qwen.gguf" --vae "$work/vae.safetensors" -p "$prompt" --cfg-scale 1.0 --steps 6 --flash-attn off,diffusion=on -W 512 -H 512 -t 4 --seed 42 -o "$out/desk-background.png"
+          /usr/bin/time -v -o "$out/inference-time-4steps.txt" timeout 40m "$exe" --diffusion-model "$work/zimage.gguf" --llm "$work/qwen.gguf" --vae "$work/vae.safetensors" -p "$prompt" --cfg-scale 1.0 --steps 4 --flash-attn off,diffusion=on -W 512 -H 512 -t 4 --seed 42 -o "$out/desk-background-4steps.png"
           python3 - "$out/desk-background.png" <<'PY'
           import pathlib, struct, sys
           p = pathlib.Path(sys.argv[1])
