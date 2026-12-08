@@ -1,9 +1,15 @@
-name: BuySell isolated Z-Image CPU step comparison
+name: BuySell isolated custom prompt and img2img CPU lab
 on:
   push:
     branches: ['lab/buysell-zimage-cpu-20261207']
     paths: ['.github/workflows/buysell-zimage-cpu-lab.yml']
   workflow_dispatch:
+    inputs:
+      prompt:
+        description: 'Public non-sensitive custom image prompt (optional)'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -13,10 +19,12 @@ jobs:
   benchmark:
     if: github.ref == 'refs/heads/lab/buysell-zimage-cpu-20261207'
     runs-on: ubuntu-26.04
-    timeout-minutes: 75
+    timeout-minutes: 65
     steps:
       - name: Download pinned public CPU engine and weights, generate background
         shell: bash
+        env:
+          CUSTOM_PROMPT: ${{ inputs.prompt || '' }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/buysell-image-results"
@@ -28,6 +36,7 @@ jobs:
           free -m
           df -h "$work"
           test "$(df -Pk "$work" | awk 'NR==2 {print $4}')" -gt 9000000
+          test "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -gt 8000000
           cd "$work"
           download() {
             local url="$1" file="$2" bytes="$3"
@@ -50,19 +59,70 @@ jobs:
           download 'https://huggingface.co/Comfy-Org/z_image_turbo/resolve/6fc90a3b1b653e935a0d175e260736de25b84df5/split_files/vae/ae.safetensors' vae.safetensors 335304388
           sha256sum zimage.gguf qwen.gguf vae.safetensors > "$out/model-sha256.txt"
           export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
-          prompt='Polished warm anime editorial illustration of an inviting modern home office desk, clean fine linework, soft golden daylight through a window, subtle shadows, fresh teal and warm cream palette, balanced perspective, open unobstructed space in the center of the desk for a real product photograph to be composited later. Detailed yet uncluttered, no text, no logos, no specific branded products, no travel scene.'
-          printf '%s\n' "$prompt" > "$out/prompt.txt"
-          /usr/bin/time -v -o "$out/inference-time.txt" timeout 40m "$exe" --diffusion-model "$work/zimage.gguf" --llm "$work/qwen.gguf" --vae "$work/vae.safetensors" -p "$prompt" --cfg-scale 1.0 --steps 6 --flash-attn off,diffusion=on -W 512 -H 512 -t 4 --seed 42 -o "$out/desk-background.png"
-          /usr/bin/time -v -o "$out/inference-time-4steps.txt" timeout 40m "$exe" --diffusion-model "$work/zimage.gguf" --llm "$work/qwen.gguf" --vae "$work/vae.safetensors" -p "$prompt" --cfg-scale 1.0 --steps 4 --flash-attn off,diffusion=on -W 512 -H 512 -t 4 --seed 42 -o "$out/desk-background-4steps.png"
-          python3 - "$out/desk-background.png" <<'PY'
-          import pathlib, struct, sys
-          p = pathlib.Path(sys.argv[1])
-          with p.open('rb') as f:
-              header=f.read(24)
-          assert header[:8] == b'\x89PNG\r\n\x1a\n'
-          assert struct.unpack('>II',header[16:24]) == (512,512)
-          assert p.stat().st_size > 1000
-          print('PNG header and dimensions PASS; visual inspection pending',p.stat().st_size)
+          # Public non-sensitive, reproducible reference: own generated diagram.
+          python3 - "$work/reference.ppm" <<'PY'
+          import sys
+          from pathlib import Path
+          # Simple original source: red roof, cream house, blue sky, green field.
+          w=h=512
+          data=bytearray()
+          for y in range(h):
+              for x in range(w):
+                  c=(152,208,238) if y<365 else (104,164,99)
+                  if 130<x<382 and 220<y<380: c=(245,220,167)
+                  if 95<x<417 and 100+abs(x-256)*0.85<y<242: c=(170,62,55)
+                  if 226<x<280 and 298<y<380: c=(105,72,53)
+                  if (161<x<211 or 303<x<353) and 260<y<303: c=(70,132,174)
+                  data.extend(c)
+          Path(sys.argv[1]).write_bytes(f'P6\n{w} {h}\n255\n'.encode()+data)
+          PY
+          cp "$work/reference.ppm" "$out/reference.ppm"
+          generate() {
+            local name="$1" prompt="$2"
+            shift 2
+            printf '%s\n' "$prompt" > "$out/$name.prompt.txt"
+            /usr/bin/time -v -o "$out/$name.time.txt" timeout 12m "$exe" --diffusion-model "$work/zimage.gguf" --llm "$work/qwen.gguf" --vae "$work/vae.safetensors" -p "$prompt" --cfg-scale 1.0 --steps 4 --flash-attn off,diffusion=on -W 512 -H 512 -t 4 --seed 42 -o "$out/$name.png" "$@" > "$out/$name.log" 2>&1
+          }
+          prompt="${CUSTOM_PROMPT:-A polished warm anime editorial illustration of a compact home exercise corner, empty foreground space for a real product photo, yoga mat, morning sunlight, clean lines, no text or logos}"
+          test "${#prompt}" -le 2000
+          generate custom "$prompt"
+          generate technology 'Editorial illustration of a modern smartphone, separate SIM card and cellular antenna, warm cream background, bold clean shapes, uncluttered, no written text, no brand logos'
+          if grep -q -- '--init-img' "$out/cli-help.txt" && grep -q -- '--strength' "$out/cli-help.txt"; then
+            # Convert PPM to PNG with the runner's existing ffmpeg, no new package.
+            if command -v ffmpeg >/dev/null; then
+              ffmpeg -hide_banner -loglevel error -y -i "$work/reference.ppm" "$out/reference.png"
+              if generate anime-reference 'Hand-painted anime countryside scene, preserve red roof, cream house, two blue windows, brown central door, green lawn and blue sky, warm light' --init-img "$out/reference.png" --strength 0.55; then
+                echo 'img2img execution PASS; visual fidelity pending' > "$out/img2img-status.txt"
+              else
+                echo 'img2img execution FAIL; see log' > "$out/img2img-status.txt"
+              fi
+            else
+              echo 'img2img SKIP: ffmpeg unavailable' > "$out/img2img-status.txt"
+            fi
+          else
+            echo 'img2img SKIP: required CLI flags unavailable' > "$out/img2img-status.txt"
+          fi
+          python3 - "$out" <<'PY'
+          import pathlib, struct, sys, zlib, json
+          out=pathlib.Path(sys.argv[1])
+          report={}
+          for p in sorted(out.glob('*.png')):
+              data=p.read_bytes()
+              assert data[:8]==b'\x89PNG\r\n\x1a\n',p
+              assert struct.unpack('>II',data[16:24])==(512,512),p
+              pos=8; end=False
+              while pos+12<=len(data):
+                  n=struct.unpack('>I',data[pos:pos+4])[0]
+                  chunk=data[pos+4:pos+8+n]
+                  assert len(chunk)==n+4 and pos+12+n<=len(data),p
+                  assert zlib.crc32(chunk)&0xffffffff==struct.unpack('>I',data[pos+8+n:pos+12+n])[0],p
+                  pos+=12+n
+                  if chunk[:4]==b'IEND': end=True; break
+              assert end and pos==len(data),p
+              report[p.name]={'bytes':len(data),'size':[512,512],'png_crc':'PASS','visual':'PENDING'}
+          assert 'custom.png' in report and 'technology.png' in report
+          (out/'verification.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
           PY
       - name: Save non-sensitive benchmark results
         if: always()
