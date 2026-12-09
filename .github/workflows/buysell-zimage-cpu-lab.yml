@@ -88,16 +88,22 @@ jobs:
           generate custom "$prompt"
           generate technology 'Editorial illustration of a modern smartphone, separate SIM card and cellular antenna, warm cream background, bold clean shapes, uncluttered, no written text, no brand logos'
           if grep -q -- '--init-img' "$out/cli-help.txt" && grep -q -- '--strength' "$out/cli-help.txt"; then
-            # Convert PPM to PNG with the runner's existing ffmpeg, no new package.
-            if command -v ffmpeg >/dev/null; then
-              ffmpeg -hide_banner -loglevel error -y -i "$work/reference.ppm" "$out/reference.png"
-              if generate anime-reference 'Hand-painted anime countryside scene, preserve red roof, cream house, two blue windows, brown central door, green lawn and blue sky, warm light' --init-img "$out/reference.png" --strength 0.55; then
-                echo 'img2img execution PASS; visual fidelity pending' > "$out/img2img-status.txt"
-              else
-                echo 'img2img execution FAIL; see log' > "$out/img2img-status.txt"
-              fi
+            # Dependency-free lossless PPM to PNG for the original synthetic reference.
+            python3 - "$work/reference.ppm" "$out/reference.png" <<'PY'
+          import sys, pathlib, struct, zlib
+          src,dst=map(pathlib.Path,sys.argv[1:])
+          magic,dimensions,maxval,rgb=src.read_bytes().split(b'\n',3)
+          w,h=map(int,dimensions.split())
+          assert magic==b'P6' and maxval==b'255' and (w,h)==(512,512) and len(rgb)==w*h*3
+          def chunk(t,d):
+              return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+          raw=b''.join(b'\0'+rgb[y*w*3:(y+1)*w*3] for y in range(h))
+          dst.write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b''))
+          PY
+            if generate anime-reference 'Hand-painted anime countryside scene, preserve red roof, cream house, two blue windows, brown central door, green lawn and blue sky, warm light' --init-img "$out/reference.png" --strength 0.55; then
+              echo 'img2img execution PASS; visual fidelity pending' > "$out/img2img-status.txt"
             else
-              echo 'img2img SKIP: ffmpeg unavailable' > "$out/img2img-status.txt"
+              echo 'img2img execution FAIL; see log' > "$out/img2img-status.txt"
             fi
           else
             echo 'img2img SKIP: required CLI flags unavailable' > "$out/img2img-status.txt"
