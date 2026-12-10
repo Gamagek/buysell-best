@@ -1,0 +1,72 @@
+name: BuySell FLUX.2 klein CPU benchmark
+on:
+  push:
+    branches: ['lab/buysell-flux2-cpu-20261210']
+    paths: ['.github/workflows/buysell-flux2-cpu.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: buysell-flux2-cpu-lab
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.ref == 'refs/heads/lab/buysell-flux2-cpu-20261210'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - name: Verify pinned files and run a synthetic 3D image benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/flux2-results"
+          work="$RUNNER_TEMP/flux2-models"
+          mkdir -p "$out" "$work"
+          exec > >(tee "$out/benchmark.log") 2>&1
+          date -u; free -m; df -h "$work"; nproc
+          test "$(df -Pk "$work" | awk 'NR==2 {print $4}')" -gt 9000000
+          test "$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)" -gt 8000000
+          cd "$work"
+          download() {
+            curl -fL --retry 1 --connect-timeout 20 --max-time 600 --max-filesize "$3" -o "$2.part" "$1"
+            test "$(stat -c %s "$2.part")" = "$3"
+            echo "$4  $2.part" | sha256sum -c -
+            mv "$2.part" "$2"
+          }
+          download 'https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1203-da1c031/sd-master-da1c031-bin-Linux-Ubuntu-26.04-x86_64.zip' engine.zip 37666644 461476e73a9b70b7d127456826d642e85b93f4cea97cc2bd27e43803245c2325
+          unzip -q engine.zip -d engine
+          exe="$(find "$work/engine" -type f \( -name sd-cli -o -name sd \) -print -quit)"
+          test -n "$exe"
+          chmod u+x "$exe"
+          export LD_LIBRARY_PATH="$(dirname "$exe"):${LD_LIBRARY_PATH:-}"
+          "$exe" --help > "$out/cli-help.txt" 2>&1 || true
+          grep -q -- '--diffusion-model' "$out/cli-help.txt"
+          grep -q -- '--llm' "$out/cli-help.txt"
+          download 'https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/3b1f5a9dc3abb32238b053aeb3d823c30afdacbd/flux-2-klein-4b-Q4_0.gguf' flux.gguf 2460378560 d1023499ef3f2f82ff7c50e6778495195c1b6cc34835741778868428111f9ff4
+          download 'https://huggingface.co/manishdashsharma/flux2-klein-4b-gguf/resolve/37899b123f28719962abcbd2a259eef6fd28c787/Qwen3-4B-Q4_K_S.gguf' qwen.gguf 2383310112 78cea0ccfd5fd7af5761f7dfdeebd2ec8f04328be0f1e6f70e2213a6f1309bc9
+          download 'https://huggingface.co/manishdashsharma/flux2-klein-4b-gguf/resolve/37899b123f28719962abcbd2a259eef6fd28c787/flux2-vae.safetensors' vae.safetensors 336211292 868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3
+          export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4
+          prompt='High quality 3D-rendered pink lotus flower, detailed layered translucent petals, natural green leaves, physically plausible materials and soft studio lighting, dark calm pond background, no text'
+          printf '%s\n' "$prompt" > "$out/prompt.txt"
+          /usr/bin/time -v -o "$out/time.txt" timeout 15m "$exe" --diffusion-model flux.gguf --llm qwen.gguf --vae vae.safetensors -p "$prompt" --cfg-scale 1.0 --steps 4 --flash-attn off,diffusion=on -W 512 -H 512 -t 4 --seed 42 -o "$out/lotus.png" > "$out/inference.log" 2>&1
+          python3 - "$out" <<'PY'
+          import pathlib,struct,sys,zlib,json,hashlib
+          out=pathlib.Path(sys.argv[1]); b=(out/'lotus.png').read_bytes()
+          assert b[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('>II',b[16:24])==(512,512)
+          p=8; end=False
+          while p+12<=len(b):
+              n=struct.unpack('>I',b[p:p+4])[0]; chunk=b[p+4:p+8+n]
+              assert p+12+n<=len(b) and zlib.crc32(chunk)&0xffffffff==struct.unpack('>I',b[p+8+n:p+12+n])[0]
+              p+=12+n
+              if chunk[:4]==b'IEND': end=True; break
+          assert end and p==len(b)
+          (out/'verification.json').write_text(json.dumps({'png_crc':'PASS','dimensions':[512,512],'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b),'visual_review':'PENDING'},indent=2))
+          PY
+      - name: Save non-sensitive benchmark results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: buysell-flux2-cpu-benchmark
+          path: ${{ runner.temp }}/flux2-results/
+          retention-days: 7
+          if-no-files-found: warn
