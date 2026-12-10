@@ -17,7 +17,7 @@ jobs:
       OMP_NUM_THREADS: 2
       OPENBLAS_NUM_THREADS: 2
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - run: pip install numpy pillow
@@ -47,7 +47,7 @@ jobs:
           p=op.parameter([1,512],np.float32)
           m=ov.Model([op.matmul(p,op.constant(np.eye(512,dtype=np.float32)),False,False)],[p])
           t=time.perf_counter()
-          c=core.compile_model(nncf.compress_weights(m,mode=nncf.CompressWeightsMode.INT8),'CPU')
+          c=core.compile_model(nncf.compress_weights(m,mode=nncf.CompressWeightsMode.INT8_ASYM),'CPU')
           assert np.allclose(c([np.ones((1,512),np.float32)])[0],1,atol=.02)
           print('RESULT NNCF INT8 compression compile and run',time.perf_counter()-t)
           PY
