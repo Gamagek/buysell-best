@@ -85,3 +85,30 @@ jobs:
               print('RESULT Real-ESRGAN',time.perf_counter()-t,y.shape)
               assert y.shape[-2:]==(512,512) and torch.isfinite(y).all()
           PY
+  prompt-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          set -eu
+          curl -fsSL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-ubuntu-x64.tar.gz -o /tmp/l.tar.gz
+          echo '881768c96a88784bfd9e90e68855612ab3929a03c2e58c80b5492fa396588529  /tmp/l.tar.gz'|sha256sum -c -
+          sudo mkdir -p /opt/llama; sudo chown "$USER" /opt/llama
+          tar -xzf /tmp/l.tar.gz --strip-components=1 -C /opt/llama
+          test -x /opt/llama/llama-completion
+
+          curl -fsSL --retry 2 https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf -o q.gguf
+          echo '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  q.gguf'|sha256sum -c -
+          cat > reason.py <<'EOF'
+          import json,sys,subprocess,os,re
+          p=json.load(sys.stdin)
+          assert isinstance(p,str) and len(p)<=2500
+          p=p.replace('<|','').replace('|>','')
+          prompt='<|im_start|>system\nWrite only one concise visual prompt under 45 words. Preserve subject, count, color, style and all constraints. Add physically plausible light, material details and framing. No text, prices or new objects.<|im_end|>\n<|im_start|>user\n'+p+'<|im_end|>\n<|im_start|>assistant\n'
+          r=subprocess.run(['/opt/llama/llama-completion','-m',sys.argv[1],'-p',prompt,'-ngl','0','-t','2','-c','2048','-n','96','--temp','0.15','--no-display-prompt','-no-cnv'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=145,env=dict(os.environ,LD_LIBRARY_PATH='/opt/llama'))
+          s=r.stdout.strip().replace('[end of text]','').strip()
+          if r.returncode or not 15<len(s)<700 or re.search('<[|/]|<think|\x1b',s):raise ValueError('No valid enhancement')
+          print(json.dumps(s))
+          EOF
+          time echo '"One red ceramic cup on a wooden table, 3D studio render"' | python3 reason.py q.gguf | tee output
+          grep -iq 'red' output && grep -iq 'cup' output || exit 1
