@@ -1,0 +1,87 @@
+name: Image pipeline CPU checks
+on:
+  push:
+    branches: [image-platform-cpu-checks-20261210]
+    paths: ['.github/workflows/image-cpu-checks.yml']
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        feature: [runtime, background, upscale]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      OMP_NUM_THREADS: 2
+      OPENBLAS_NUM_THREADS: 2
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pillow
+      - if: matrix.feature == 'runtime'
+        run: |
+          pip install openvino nncf onnxruntime onnx
+          python - <<'PY'
+          import numpy as np, openvino as ov, nncf, onnxruntime as ort, onnx, time
+          from onnx import helper as h
+          x=np.random.default_rng(1).random((1,3,128,128),dtype=np.float32)
+          def port(name): return h.make_tensor_value_info(name,1,list(x.shape))
+          g=h.make_graph([h.make_node('Relu',['x'],['y'])],'check',[port('x')],[port('y')])
+          m=h.make_model(g,ir_version=9,opset_imports=[h.make_opsetid('',17)])
+          onnx.save(m,'probe.onnx')
+          core=ov.Core()
+          model=core.read_model('probe.onnx')
+          a=core.compile_model(model,'CPU')
+          b=ort.InferenceSession('probe.onnx',providers=['CPUExecutionProvider'])
+          def bench(name,f):
+              t=time.perf_counter()
+              for _ in range(20): y=f()
+              print('RESULT',name,round(50*(time.perf_counter()-t),3),'ms')
+              assert np.allclose(y,x)
+          bench('OpenVINO',lambda:a([x])[0])
+          bench('ORT',lambda:b.run(None,{'x':x})[0])
+          import openvino.opset13 as op
+          p=op.parameter([1,512],np.float32)
+          m=ov.Model([op.matmul(p,op.constant(np.eye(512,dtype=np.float32)),False,False)],[p])
+          t=time.perf_counter()
+          c=core.compile_model(nncf.compress_weights(m,mode=nncf.CompressWeightsMode.INT8),'CPU')
+          assert np.allclose(c([np.ones((1,512),np.float32)])[0],1,atol=.02)
+          print('RESULT NNCF INT8 compression compile and run',time.perf_counter()-t)
+          PY
+      - if: matrix.feature == 'background'
+        run: |
+          pip install 'rembg[cpu]'
+          python - <<'PY'
+          from rembg import remove,new_session
+          from PIL import Image,ImageDraw
+          import time
+          im=Image.new('RGB',(512,512),'white')
+          ImageDraw.Draw(im).ellipse((100,100,400,400),fill='red')
+          s=new_session('u2netp')
+          t=time.perf_counter()
+          out=remove(im,session=s)
+          print('RESULT rembg',time.perf_counter()-t,out.size,out.getextrema()[-1])
+          assert out.getpixel((250,250))[3]>128 and out.getpixel((0,0))[3]<128
+          PY
+      - if: matrix.feature == 'upscale'
+        run: |
+          pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install setuptools==75.8.0 wheel
+          pip install --no-build-isolation realesrgan==0.3.0
+          curl -fLsS https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth -o model.pth
+          python - <<'PY'
+          import sys,torch,time,torchvision.transforms.functional as F
+          sys.modules['torchvision.transforms.functional_tensor']=F
+          from realesrgan.archs.srvgg_arch import SRVGGNetCompact
+          m=SRVGGNetCompact(num_in_ch=3,num_out_ch=3,num_feat=64,num_conv=32,upscale=4,act_type='prelu').eval()
+          state=torch.load('model.pth',map_location='cpu',weights_only=True)
+          m.load_state_dict(state.get('params_ema',state.get('params')))
+          with torch.inference_mode():
+              t=time.perf_counter()
+              y=m(torch.rand(1,3,128,128))
+              print('RESULT Real-ESRGAN',time.perf_counter()-t,y.shape)
+              assert y.shape[-2:]==(512,512) and torch.isfinite(y).all()
+          PY
